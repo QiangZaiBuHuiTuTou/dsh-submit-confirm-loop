@@ -1,9 +1,9 @@
 {
   "name": "dsh-submit-confirm-loop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "After every chat submission, automatically applies a confirm-before-work loop: detailed understanding, matching installed skills, and a confirmation question. Only an exact 正确/正確 proceeds; 取消 exits.",
+  "description": "After every chat submission, automatically applies a confirm-before-work loop: detailed understanding, matching installed skills, and a confirmation question. Only an exact 正确/正確 proceeds; 取消 exits; an unexpectedly interrupted reply can be resumed with the exact keyword 继续/繼續 without treating it as confirmation.",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
@@ -26,7 +26,7 @@
     }
   },
   "scripts": {
-    "test": "node test/content.test.js && node test/plugin.test.js"
+    "test": "node test/content.test.js && node test/interruption.test.js && node test/plugin.test.js"
   },
   "engines": {
     "node": ">=22"

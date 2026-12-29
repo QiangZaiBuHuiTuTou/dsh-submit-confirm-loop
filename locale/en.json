@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Submit-Confirm Loop",
-    "description": "Automatically applies a confirm-before-work loop after every chat submission: detailed understanding, matching installed skills, and a confirmation question. Only an exact 正确/正確 proceeds; 取消 exits."
+    "description": "Automatically applies a confirm-before-work loop after every chat submission: detailed understanding, matching installed skills, and a confirmation question. Only an exact 正确/正確 proceeds; 取消 exits. If a reply is unexpectedly interrupted, it shows a hint that the exact keyword 继续/繼續 resumes it (never as confirmation)."
   }
 }

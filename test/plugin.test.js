@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { apply, inject, name } from '../index.js'
-import { SKILL_BODY, SKILL_DESCRIPTION, SKILL_NAME, SOURCE_KIND } from '../lib/content.js'
+import { INTERRUPTED_SUMMARY, SKILL_BODY, SKILL_DESCRIPTION, SKILL_NAME, SOURCE_KIND } from '../lib/content.js'
 
 function harness() {
   const registrations = []
@@ -150,4 +150,159 @@ test('an aborted step is left untouched', async () => {
   const original = enter([userMessage('aborted', '一般訊息')])
   const result = await listener({ signal: { aborted: true } }, async () => original)
   assert.equal(result, original)
+})
+
+let eventSequence = 100
+function sessionEvent(type, data) {
+  eventSequence += 1
+  return { type, seq: eventSequence, time: 2000 + eventSequence, data }
+}
+
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 25))
+}
+
+test('resume with a verified interrupted log quotes the partial reply', async () => {
+  const events = [
+    sessionEvent('turn/start', { turn: 1 }),
+    sessionEvent('user/message', { id: 'old', role: 'user', content: [{ type: 'text', text: '幫我寫報告' }], source: { kind: 'user' } }),
+    sessionEvent('assistant/attempt', {
+      turn: 1,
+      step: 1,
+      stream: [{ type: 'text-chunks', texts: ['第一章', '已經寫到一半'] }],
+    }),
+    sessionEvent('turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'QUOTA', message: 'quota' } } }),
+    sessionEvent('turn/start', { turn: 2 }),
+  ]
+  let readCount = 0
+  const session = {
+    id: 's-resume',
+    header: {},
+    readEvents: async () => {
+      readCount += 1
+      return events
+    },
+  }
+  const h = harness()
+  const listener = h.listeners.get('agent/pre-step')
+  const result = await listener(
+    { turn: 2, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-resume', '  繼續\n')]),
+  )
+  const injected = result.messages.at(-1)
+  assert.equal(readCount, 1)
+  assert.equal(injected.source.kind, SOURCE_KIND)
+  assert.match(injected.content[0].text, /精確分類：接續關鍵字/)
+  assert.match(injected.content[0].text, /上一個回合確實意外中斷（模型或連線錯誤，代碼 QUOTA）/)
+  assert.match(injected.content[0].text, /「继续」或「繼續」不是確認/)
+  assert.ok(injected.content[0].text.includes('<<<中斷前的部分回覆開始>>>\n第一章已經寫到一半\n<<<中斷前的部分回覆結束>>>'))
+  assert.equal(injected.content[0].text.includes(SKILL_BODY), false)
+})
+
+test('resume after a normal completion says there is nothing to resume', async () => {
+  const events = [
+    sessionEvent('turn/start', { turn: 1 }),
+    sessionEvent('turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    sessionEvent('turn/start', { turn: 2 }),
+  ]
+  const session = { id: 's-complete', header: {}, readEvents: async () => events }
+  const h = harness()
+  const listener = h.listeners.get('agent/pre-step')
+  const result = await listener(
+    { turn: 2, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-resume-2', '继续')]),
+  )
+  const text = result.messages.at(-1).content[0].text
+  assert.match(text, /目前沒有因意外中斷而可接續的未完成回覆/)
+  assert.equal(text.includes('確實意外中斷'), false)
+})
+
+test('resume falls back to conversation context when reading the log fails', async () => {
+  const session = { id: 's-broken', readEvents: async () => { throw new Error('read failed') } }
+  const h = harness()
+  const listener = h.listeners.get('agent/pre-step')
+  const result = await listener(
+    { turn: 2, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-resume-3', '继续')]),
+  )
+  assert.match(result.messages.at(-1).content[0].text, /外掛這次無法核對會話事件/)
+})
+
+test('only a resume keyword reads the session log', async () => {
+  let readCount = 0
+  const session = { id: 's-no-read', readEvents: async () => { readCount += 1; return [] } }
+  const h = harness()
+  const listener = h.listeners.get('agent/pre-step')
+  await listener(
+    { turn: 2, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-general', '幫我整理資料')]),
+  )
+  assert.equal(readCount, 0)
+})
+
+test('an unexpected turn end appends one frozen notice message after publication ends', async () => {
+  const h = harness()
+  const onSessionEvent = h.listeners.get('session/event')
+  assert.equal(typeof onSessionEvent, 'function')
+  const appended = []
+  let publishing = true
+  const session = {
+    id: 's-notice',
+    header: {},
+    append(type, data, options) {
+      if (publishing) throw new Error('reentrant append')
+      appended.push({ type, data, options })
+      return { type, seq: 777 }
+    },
+  }
+  const end = sessionEvent('turn/end', { turn: 3, reason: { kind: 'error', error: { code: 'QUOTA' } } })
+  onSessionEvent(session, end)
+  publishing = false
+  await settle()
+
+  assert.equal(appended.length, 1)
+  assert.equal(appended[0].type, 'user/message')
+  assert.equal(appended[0].options.surfaceOp, 'append')
+  assert.equal(appended[0].data.source.kind, SOURCE_KIND)
+  assert.equal(appended[0].data.source.form, 'notice')
+  assert.equal(appended[0].data.source.summary, INTERRUPTED_SUMMARY)
+  assert.match(appended[0].data.content[0].text, /模型回覆意外中斷.*QUOTA/)
+  assert.equal(appended[0].data.source.kind === 'user', false)
+
+  onSessionEvent(session, end)
+  await settle()
+  assert.equal(appended.length, 1, 'same turn/end is never notified twice')
+})
+
+test('non-interruption ends, subagent sessions and non-end events append nothing', async () => {
+  const h = harness()
+  const onSessionEvent = h.listeners.get('session/event')
+  const appended = []
+  const session = { id: 's-ignore', header: {}, append: (...args) => appended.push(args) }
+  onSessionEvent(session, sessionEvent('turn/start', { turn: 1 }))
+  onSessionEvent(session, sessionEvent('assistant/message', { turn: 1, step: 1, message: {} }))
+  for (const reason of [
+    { kind: 'completed' },
+    { kind: 'max-tokens' },
+    { kind: 'aborted', reason: { kind: 'user' } },
+    { kind: 'error', error: { code: 'UNKNOWN' } },
+  ]) {
+    onSessionEvent(session, sessionEvent('turn/end', { turn: 2, reason }))
+  }
+  await settle()
+  assert.equal(appended.length, 0)
+
+  const subagent = { id: 's-subagent', header: { origin: 'subagent' }, append: (...args) => appended.push(args) }
+  onSessionEvent(subagent, sessionEvent('turn/end', { turn: 2, reason: { kind: 'error', error: { code: 'QUOTA' } } }))
+  await settle()
+  assert.equal(appended.length, 0)
+})
+
+test('a failed notice append is logged and never breaks event dispatch', async () => {
+  const h = harness()
+  const onSessionEvent = h.listeners.get('session/event')
+  const session = { id: 's-append-fails', header: {}, append() { throw new Error('append failed') } }
+  onSessionEvent(session, sessionEvent('turn/end', { turn: 4, reason: { kind: 'error', error: { code: 'QUOTA' } } }))
+  await settle()
+  assert.ok(h.warnings.some((line) => line.includes('interruption notice not appended')))
 })
