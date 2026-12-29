@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Submit-Confirm Loop",
+    "description": "Automatically applies a confirm-before-work loop after every chat submission: detailed understanding, matching installed skills, and a confirmation question. Only an exact 正确/正確 proceeds; 取消 exits."
+  }
+}

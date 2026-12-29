@@ -1,0 +1,9 @@
+# dsh-submit-confirm-loop bundle patch: one Host row.
+#
+# The row name resolves from the profile's node_modules after `plugin_manager`
+# action `install_bundle` installs this package. On every new user submission
+# the plugin injects its submit-confirm-loop skill directive, and registers the
+# same workflow as the model/user-invocable `submit-confirm-loop` skill.
+- insert:
+    - id: submit-confirm-loop
+      name: dsh-submit-confirm-loop
