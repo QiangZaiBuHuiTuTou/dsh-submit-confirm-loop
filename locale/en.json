@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Submit-Confirm Loop",
-    "description": "Automatically applies a confirm-before-work loop after every chat submission: detailed understanding, matching installed skills, and a confirmation question. Only an exact 正确/正確 proceeds; 取消 exits. If a reply is unexpectedly interrupted, it shows a hint that the exact keyword 继续/繼續 resumes it (never as confirmation)."
+    "description": "Automatically applies a confirm-before-work loop after every chat submission: first asks a single-select question about the invocation requirement for each matching installed skill, then gives detailed understanding and a confirmation question. The first understanding item shows the session's actual working directory supplied by the plugin; by default a task folder is auto-named under it, created after confirmation only when absent and reused when present. Only an exact 正确/正確 proceeds; 取消 exits. If a reply is unexpectedly interrupted, the exact keyword 继续/繼續 resumes it (never as confirmation). The exact phrase 更改技能要求 opens paged multi-select cards to edit this session's invocation requirements for invoked skills."
   }
 }

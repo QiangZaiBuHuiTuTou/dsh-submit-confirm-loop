@@ -15,8 +15,11 @@
  * already streamed before the failure.
  *
  * The plugin does not execute any user task itself, does not touch the
- * network or filesystem, and keeps no cross-turn pending state: whether a
- * confirmation question is open is read by the model from the conversation.
+ * network or filesystem. For the current work session only, it keeps an
+ * in-memory record of skills that were actually invoked and the invocation
+ * requirement the user selected through the built-in question cards. That
+ * record is never persisted or shared across sessions. Whether a confirmation
+ * question is open is still read by the model from the conversation.
  */
 import { randomUUID } from 'node:crypto'
 import {
@@ -33,9 +36,10 @@ import {
   renderDirective,
   renderInterruptionNotice,
 } from './lib/content.js'
+import { createSessionState, describeSessionState, ingestSessionEvent } from './lib/invocation.js'
 
 export const name = SKILL_NAME
-export const inject = ['skills']
+export const inject = ['skills', 'workingDirectory']
 
 /** Remember recently processed message ids so a retried pre-step never doubles an injection. */
 const SEEN_LIMIT = 512
@@ -45,6 +49,80 @@ const NOTIFIED_LIMIT = 512
 
 /** Cached dynamic-import probe for the Host's official message factory. */
 let officialCreateUserMessage
+
+/** Live per-session state. Bounded so abandoned sessions cannot grow forever. */
+const STATE_LIMIT = 64
+const sessionStates = new Map()
+
+/**
+ * Read the session's committed working directory without filesystem I/O.
+ * `WorkingDirectoryService.get()` is the current workspace root (the original
+ * project before any Host workspace-root move, or the moved directory after),
+ * so it must not be replaced by a hard-coded workspace name. Fall back to the
+ * original header only when a minimal test harness has no service.
+ */
+function workspacePathOf(ctx, session) {
+  try {
+    if (session && ctx.workingDirectory && typeof ctx.workingDirectory.get === 'function') {
+      const current = ctx.workingDirectory.get(session)
+      if (typeof current === 'string' && current.trim() !== '') return current.trim()
+    }
+  } catch (error) {
+    try {
+      ctx.logger?.warn?.(`[${SOURCE_KIND}] working-directory lookup skipped: ${String(error)}`)
+    } catch {
+      // Logging must never break the pre-step pipeline.
+    }
+  }
+  const cwd = session?.header?.cwd
+  return typeof cwd === 'string' ? cwd.trim() : ''
+}
+
+/**
+ * @param {string} key
+ * @returns {ReturnType<typeof createSessionState>}
+ */
+function getSessionState(key) {
+  let state = sessionStates.get(key)
+  if (state === undefined) {
+    state = createSessionState()
+    sessionStates.set(key, state)
+    while (sessionStates.size > STATE_LIMIT) {
+      const oldest = sessionStates.keys().next().value
+      if (oldest === undefined || oldest === key) break
+      sessionStates.delete(oldest)
+    }
+  }
+  return state
+}
+
+/**
+ * On the first pre-step after this plugin instance loaded, replay the existing
+ * session log once so a hot-reload does not forget skills invoked earlier in
+ * the same work session. Failure leaves the live state usable.
+ * @param {ReturnType<typeof createSessionState>} state
+ * @param {object} session
+ * @returns {Promise<readonly object[]|null>} events read now, or null when no read was needed
+ */
+async function hydrateSessionState(state, session) {
+  if (state.hydrated === true) return null
+  if (!session || typeof session.readEvents !== 'function') {
+    state.hydrated = true
+    return null
+  }
+  try {
+    const events = await session.readEvents()
+    if (Array.isArray(events)) {
+      for (const event of events) ingestSessionEvent(state, event)
+      state.hydrated = true
+      return events
+    }
+  } catch {
+    // Keep hydrated=false so a later pre-step can retry; live events still
+    // keep feeding the record in the meantime.
+  }
+  return null
+}
 
 /**
  * Ask the Host's @deepseek-ai/dsh-llm for the official factory when that
@@ -116,13 +194,14 @@ function remember(seen, key, limit = SEEN_LIMIT) {
  * reported as `null` (unknown) so the model falls back to conversation
  * context instead of the plugin claiming there is nothing to resume.
  * @param {object} payload agent/pre-step payload
+ * @param {readonly object[]|null} [preloadedEvents] events already read during this pre-step
  * @returns {Promise<{resumable: boolean, reason?: unknown, partialText?: string}|null>}
  */
-async function probeResumption(payload) {
+async function probeResumption(payload, preloadedEvents = null) {
   try {
     const session = payload?.agent?.session
     if (!session || typeof session.readEvents !== 'function' || !Number.isFinite(payload?.turn)) return null
-    const events = await session.readEvents()
+    const events = Array.isArray(preloadedEvents) ? preloadedEvents : await session.readEvents()
     if (!Array.isArray(events)) return null
     const turnEnd = findResumableTurnEnd(events, payload.turn)
     if (turnEnd === null) return { resumable: false }
@@ -169,8 +248,11 @@ export function apply(ctx) {
   // model-visible context notice (a `user/message` with a notice source).
   ctx.on('session/event', (session, event) => {
     try {
-      if (event?.type !== 'turn/end') return
       if (session?.header?.origin === 'subagent') return
+      if (typeof session?.id === 'string' && session.id !== '') {
+        ingestSessionEvent(getSessionState(`session:${session.id}`), event)
+      }
+      if (event?.type !== 'turn/end') return
       const reason = event.data?.reason
       if (!isUnexpectedInterruption(reason)) return
 
@@ -213,6 +295,12 @@ export function apply(ctx) {
       const submitter = String(payload?.agent?.id ?? payload?.agentId ?? 'unknown-agent')
       const turn = Number.isFinite(payload?.turn) ? payload.turn : 0
       const step = Number.isFinite(payload?.step) ? payload.step : 0
+      const session = payload?.agent?.session
+      const workspacePath = workspacePathOf(ctx, session)
+      const stateKey =
+        typeof session?.id === 'string' && session.id !== '' ? `session:${session.id}` : `agent:${submitter}`
+      const state = getSessionState(stateKey)
+      const freshlyReadEvents = await hydrateSessionState(state, session)
       const fresh = []
 
       for (let index = 0; index < decision.messages.length; index += 1) {
@@ -232,8 +320,13 @@ export function apply(ctx) {
       const injected = []
       for (const { message } of fresh) {
         const kind = classifySubmission(messageText(message))
-        const probe = kind === 'resume' ? await probeResumption(payload) : undefined
-        const rendered = renderDirective(kind, probe ?? undefined)
+        const probe = kind === 'resume' ? await probeResumption(payload, freshlyReadEvents) : undefined
+        const rendered = renderDirective(kind, {
+          ...(probe ?? {}),
+          stateSummary: describeSessionState(state),
+          invokedSkills: [...state.invoked],
+          workspacePath,
+        })
         injected.push(await createInjectedMessage(rendered.text, rendered.source))
       }
 

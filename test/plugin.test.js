@@ -3,7 +3,7 @@ import test from 'node:test'
 import { apply, inject, name } from '../index.js'
 import { INTERRUPTED_SUMMARY, SKILL_BODY, SKILL_DESCRIPTION, SKILL_NAME, SOURCE_KIND } from '../lib/content.js'
 
-function harness() {
+function harness(options = {}) {
   const registrations = []
   const listeners = new Map()
   const warnings = []
@@ -13,6 +13,11 @@ function harness() {
       register(skill) {
         registrations.push(skill)
         return () => {}
+      },
+    },
+    workingDirectory: {
+      get(session) {
+        return options.workspacePath ?? session?.header?.cwd
       },
     },
     on(event, listener) {
@@ -39,7 +44,7 @@ function enter(messages) {
 
 test('plugin metadata and runtime skill registration', () => {
   assert.equal(name, SKILL_NAME)
-  assert.deepEqual(inject, ['skills'])
+  assert.deepEqual(inject, ['skills', 'workingDirectory'])
   const h = harness()
   assert.equal(h.registrations.length, 1)
   const skill = h.registrations[0]
@@ -69,6 +74,26 @@ test('a general submission gets one synthetic instruction message appended', asy
   assert.ok(injected.content[0].text.includes(SKILL_BODY))
   assert.ok(Object.isFrozen(injected))
   assert.ok(Object.isFrozen(injected.content))
+})
+
+test('a directive carries the committed working directory, not a hard-coded workspace name', async () => {
+  const workspace = 'D:\\Work\\另一個專案'
+  const h = harness({ workspacePath: workspace })
+  const listener = h.listeners.get('agent/pre-step')
+  const session = {
+    id: 's-workspace-path',
+    header: { cwd: 'D:\\stale\\original-header' },
+    readEvents: async () => [],
+  }
+  const result = await listener(
+    { turn: 1, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-workdir', '請幫我整理資料')]),
+  )
+  const text = result.messages.at(-1).content[0].text
+  assert.ok(text.includes(`[本會話目前實際工作區路徑]\n${workspace}\n`))
+  assert.match(text, /第一條固定先寫「實操路徑：<路徑>」/)
+  assert.match(text, /默認在該實操路徑下新建一個以任務內容自動識別、自動命名的任務文件夾/)
+  assert.match(text, /不存在才建立新文件夾並在其中操作/)
 })
 
 test('the same admitted message is never injected twice on a retried pre-step', async () => {
@@ -228,16 +253,158 @@ test('resume falls back to conversation context when reading the log fails', asy
   assert.match(result.messages.at(-1).content[0].text, /外掛這次無法核對會話事件/)
 })
 
-test('only a resume keyword reads the session log', async () => {
+test('the session log is read once for initial hydration, then ordinary submissions do not read it', async () => {
   let readCount = 0
-  const session = { id: 's-no-read', readEvents: async () => { readCount += 1; return [] } }
+  const session = { id: 's-hydrate-once', header: {}, readEvents: async () => { readCount += 1; return [] } }
   const h = harness()
   const listener = h.listeners.get('agent/pre-step')
   await listener(
     { turn: 2, step: 1, agent: { id: 'a', session } },
-    async () => enter([userMessage('u-general', '幫我整理資料')]),
+    async () => enter([userMessage('u-general-1', '幫我整理資料')]),
   )
-  assert.equal(readCount, 0)
+  assert.equal(readCount, 1)
+  await listener(
+    { turn: 3, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-general-2', '再幫我整理另一份')]),
+  )
+  assert.equal(readCount, 1)
+})
+
+function askSessionEvents(callId, answers, idPrefix = 'scl-req::') {
+  return [
+    sessionEvent('tool/call', {
+      turn: 8,
+      step: 1,
+      callId,
+      name: 'ask_user_question',
+      arguments: JSON.stringify({ questions: answers.map((answer) => ({ id: `${idPrefix}${answer.skill}` })) }),
+    }),
+    sessionEvent('tool/result', {
+      turn: 8,
+      step: 1,
+      message: {
+        id: `result-${callId}`,
+        role: 'tool',
+        toolCallId: callId,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            answers: answers.map(({ skill, ...answer }) => ({ id: `${idPrefix}${skill}`, ...answer })),
+          }),
+        }],
+      },
+    }),
+  ]
+}
+
+test('the first directive replays earlier invocations and recorded requirements for this session', async () => {
+  const events = [
+    sessionEvent('user/message', {
+      id: 'old-skill-1',
+      role: 'user',
+      content: [],
+      source: { kind: 'skill-invocation', name: 'dsh-doc' },
+    }),
+    ...askSessionEvents('ask-old-1', [{ skill: 'dsh-doc', selected: [], custom: '先查 API 再回答' }]),
+    sessionEvent('tool/call', {
+      turn: 8,
+      step: 1,
+      callId: 'skill-old-2',
+      name: 'skill',
+      arguments: JSON.stringify({ name: 'zh-tdd' }),
+    }),
+    sessionEvent('tool/result', {
+      turn: 8,
+      step: 1,
+      message: { id: 'result-old-2', role: 'tool', toolCallId: 'skill-old-2', content: [{ type: 'text', text: 'loaded' }] },
+    }),
+  ]
+  let readCount = 0
+  const session = { id: 's-replay-state', header: {}, readEvents: async () => { readCount += 1; return events } }
+  const h = harness()
+  const listener = h.listeners.get('agent/pre-step')
+  const result = await listener(
+    { turn: 9, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-after-reload', '再幫我整理資料')]),
+  )
+  const text = result.messages.at(-1).content[0].text
+  assert.equal(readCount, 1)
+  assert.match(text, /已調用過的技能（依首次調用順序）：「dsh-doc」、「zh-tdd」/)
+  assert.match(text, /dsh-doc：使用者自主輸入的調用要求 →「先查 API 再回答」/)
+  assert.match(text, /以上只是外掛在本工作階段保存的事實/)
+  assert.ok(text.indexOf('[外掛記錄的本次工作階段狀態]') > text.indexOf(SKILL_BODY))
+})
+
+test('the exact change request gets its own directive with the tracked invoked skills', async () => {
+  const events = [
+    sessionEvent('user/message', {
+      id: 'old-skill-change',
+      role: 'user',
+      content: [],
+      source: { kind: 'skill-invocation', name: 'dsh-doc' },
+    }),
+  ]
+  const session = { id: 's-change-directive', header: {}, readEvents: async () => events }
+  const h = harness()
+  const listener = h.listeners.get('agent/pre-step')
+  const result = await listener(
+    { turn: 9, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-change', '更改技能要求')]),
+  )
+  const text = result.messages.at(-1).content[0].text
+  assert.match(text, /精確分類：更改技能要求/)
+  assert.match(text, /不要先檢查待確認流程/)
+  assert.match(text, /已調用技能（依首次調用順序，共 1 個）：「dsh-doc」/)
+  assert.ok(text.includes(SKILL_BODY))
+  assert.equal(text.includes('精確分類：一般提交'), false)
+})
+
+test('live committed skill and answer events update the next directive without another log read', async () => {
+  let readCount = 0
+  const appended = []
+  const session = {
+    id: 's-live-state',
+    header: {},
+    readEvents: async () => { readCount += 1; return [] },
+    append: (...args) => appended.push(args),
+  }
+  const h = harness()
+  const onSessionEvent = h.listeners.get('session/event')
+  const listener = h.listeners.get('agent/pre-step')
+
+  await listener(
+    { turn: 2, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-first-after-load', '第一次在這外掛版本中提交')]),
+  )
+  assert.equal(readCount, 1)
+
+  const liveEvents = [
+    sessionEvent('tool/call', {
+      turn: 3,
+      step: 1,
+      callId: 'live-skill',
+      name: 'skill',
+      arguments: JSON.stringify({ name: 'zh-code-review' }),
+    }),
+    sessionEvent('tool/result', {
+      turn: 3,
+      step: 1,
+      message: { id: 'result-live-skill', role: 'tool', toolCallId: 'live-skill', content: [{ type: 'text', text: 'ok' }] },
+    }),
+    ...askSessionEvents('ask-live', [{ skill: 'zh-code-review', selected: ['只看安全性'], custom: '' }]),
+  ]
+  for (const event of liveEvents) onSessionEvent(session, event)
+  await settle()
+  assert.equal(appended.length, 0)
+
+  const result = await listener(
+    { turn: 4, step: 1, agent: { id: 'a', session } },
+    async () => enter([userMessage('u-second-after-load', '繼續一般提交')]),
+  )
+  const text = result.messages.at(-1).content[0].text
+  assert.equal(readCount, 1, 'the live events update in-memory state; no extra readEvents call')
+  assert.match(text, /已調用過的技能（依首次調用順序）：「zh-code-review」/)
+  assert.match(text, /zh-code-review：使用者選擇的推薦調用語句 →「只看安全性」/)
 })
 
 test('an unexpected turn end appends one frozen notice message after publication ends', async () => {
