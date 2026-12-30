@@ -129,6 +129,35 @@ test('the notice line appends the exact simplified hint for changing requirement
   assert.ok(SKILL_BODY.includes('更改技能要求'))
 })
 
+test('three-step feedback uses indented sub-bullets and the notice is a four-line two-space block', () => {
+  assert.deepEqual(NOTICE_LINE.split('\n'), [
+    '提示：',
+    '  只有明確回覆「正确」或「正確」兩字才會開始實際操作。',
+    '  回覆「取消」兩字則退出當前確認流程。',
+    `  ${CHANGE_HINT_LINE}`,
+  ])
+
+  for (const needle of [
+    '內容從下一行起寫次級分點',
+    '次級分點以「   - 」開頭',
+    '每一點只講一件事',
+    '可以一直增加分點把細節說完整',
+    '每一項目各佔一點',
+    '`提示：` 必須單獨成行',
+    '三則提示各佔一行、行首固定空兩格、不加項目符號',
+    '未來新增提示時也沿用每則一行、行首空兩格的格式',
+  ]) {
+    assert.ok(SKILL_BODY.includes(needle), `SKILL_BODY should include ${JSON.stringify(needle)}`)
+  }
+
+  const body = SKILL_BODY.split('\n')
+  for (const heading of ['1. 理解意圖：', '2. 搜尋已安裝技能：', '3. 回饋並詢問確認：']) {
+    const index = body.indexOf(heading)
+    assert.ok(index >= 0, `${heading} is on its own line`)
+    assert.match(body[index + 1], /^   - /, `${heading} is followed by an indented sub-bullet`)
+  }
+})
+
 test('skill rules require the question card, exact option order, and the four-skill batches', () => {
   for (const needle of [
     'ask_user_question',

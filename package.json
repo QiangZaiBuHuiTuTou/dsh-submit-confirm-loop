@@ -1,9 +1,9 @@
 {
   "name": "dsh-submit-confirm-loop",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
-  "description": "After every chat submission, automatically applies a confirm-before-work loop: asks a question card about each matching skill's invocation requirement, then gives detailed understanding and a confirmation question. The understanding feedback shows the session's actual working directory, read from WorkingDirectoryService; by default a task folder is auto-named under it, created after confirmation only when absent and reused when present. Only an exact 正确/正確 proceeds; 取消 exits; an unexpectedly interrupted reply can be resumed with the exact keyword 继续/繼續 without treating it as confirmation. The exact phrase 更改技能要求 edits this session's recorded invocation requirements via paged multi-select cards.",
+  "description": "After every chat submission, automatically applies a confirm-before-work loop: asks a question card about each matching skill's invocation requirement, then gives detailed understanding and a confirmation question. Every feedback step uses scannable indented sub-bullets; the final notice puts 提示： on its own line and each of the three prompts on its own two-space-indented line. The understanding feedback shows the session's actual working directory, read from WorkingDirectoryService; by default a task folder is auto-named under it, created after confirmation only when absent and reused when present. Only an exact 正确/正確 proceeds; 取消 exits; an unexpectedly interrupted reply can be resumed with the exact keyword 继续/繼續 without treating it as confirmation. The exact phrase 更改技能要求 edits this session's recorded invocation requirements via paged multi-select cards.",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
